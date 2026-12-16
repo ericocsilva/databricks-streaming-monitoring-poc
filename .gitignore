@@ -1,0 +1,19 @@
+.DS_Store
+outputs/
+.databricks/
+__pycache__/
+*.pyc
+*.bak
+
+# Local tooling / IDE / agent folders — never shared
+.ai-dev-kit/
+.claude/
+.cursor/
+.vscode/
+.isaac/
+.idea/
+.mcp.json
+.github/skills/
+.databricks-resources.json
+.env
+inputs/

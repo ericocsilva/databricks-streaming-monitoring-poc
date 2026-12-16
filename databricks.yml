@@ -1,0 +1,31 @@
+bundle:
+  name: acme-bank-streaming-monitoring-poc
+
+include:
+  - resources/*.yml
+
+variables:
+  warehouse_id:
+    description: SQL warehouse used by the dashboard
+    lookup:
+      warehouse: Serverless Starter Warehouse
+  catalog_name:
+    description: Unity Catalog catalog for the PoC
+    default: main
+  schema_name:
+    description: Schema within the catalog
+    default: acme_bank_streaming_monitoring
+  checkpoint_base:
+    description: UC Volume path for streaming checkpoints
+    default: /Volumes/${var.catalog_name}/${var.schema_name}/checkpoints
+
+targets:
+  dev:
+    mode: development
+    default: true
+
+  prod:
+    mode: production
+    variables:
+      catalog_name: main
+      schema_name: acme_bank_streaming_monitoring_prod
