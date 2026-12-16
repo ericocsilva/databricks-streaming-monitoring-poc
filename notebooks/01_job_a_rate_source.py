@@ -30,8 +30,36 @@ print(f"Rows/sec        : {rows_per_second}")
 # COMMAND ----------
 
 import json
+import requests
 from datetime import datetime, timezone
 from pyspark.sql.streaming import StreamingQueryListener
+
+# ── Dynatrace Metrics Ingest (Option 2b) ──────────────────────────────────────
+DT_METRICS_INGEST_URL = "https://iuo13365.live.dynatrace.com/api/v2/metrics/ingest"
+DT_API_TOKEN          = "YOUR_DT_TOKEN"   # ← Replace or use dbutils.secrets.get()
+
+def send_dynatrace_metrics(row: dict):
+    """Push one micro-batch row to Dynatrace MINT API."""
+    query_name = row["query_name"].replace(" ", "_")
+    ts_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    lines = [
+        f"acme_bank.streaming.batch_duration_ms,query_name={query_name} gauge,{row['batch_duration_ms']} {ts_ms}",
+        f"acme_bank.streaming.input_rows_per_second,query_name={query_name} gauge,{row['input_rows_per_second']} {ts_ms}",
+        f"acme_bank.streaming.processed_rows_per_second,query_name={query_name} gauge,{row['processed_rows_per_second']} {ts_ms}",
+        f"acme_bank.streaming.num_input_rows,query_name={query_name} gauge,{row['num_input_rows']} {ts_ms}",
+    ]
+    try:
+        resp = requests.post(
+            DT_METRICS_INGEST_URL,
+            headers={"Authorization": f"Api-Token {DT_API_TOKEN}", "Content-Type": "text/plain; charset=utf-8"},
+            data="\n".join(lines),
+            timeout=5,
+        )
+        if resp.status_code not in (202, 204):
+            print(f"[Dynatrace] Unexpected response: {resp.status_code} {resp.text}")
+    except Exception as exc:
+        print(f"[Dynatrace] WARNING: failed to send metrics: {exc}")
+# ──────────────────────────────────────────────────────────────────────────────
 
 # DBTITLE 1,AcmeBankStreamingListener — registers before any stream starts
 class AcmeBankStreamingListener(StreamingQueryListener):
@@ -81,7 +109,7 @@ class AcmeBankStreamingListener(StreamingQueryListener):
                   .write.format("delta").mode("append")
                   .saveAsTable(self._table))
             # ── Dynatrace integration point ─────────────────────────────────────
-            # send_dynatrace_metrics(row)   # see docs/dynatrace-integration.md
+            send_dynatrace_metrics(row)
             # ───────────────────────────────────────────────────────────────────
         except Exception as exc:
             print(f"[Listener] WARNING: failed to write metrics row: {exc}")

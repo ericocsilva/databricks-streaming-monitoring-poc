@@ -28,7 +28,7 @@ resources:
               spark.sql.streaming.metricsEnabled: "true"
 
       continuous:
-        pause_status: UNPAUSED
+        pause_status: PAUSED
 
     acme_bank_stream_job_b:
       name: acme_bank_stream_job_b
@@ -56,34 +56,31 @@ resources:
               spark.sql.streaming.metricsEnabled: "true"
 
       continuous:
-        pause_status: UNPAUSED
+        pause_status: PAUSED
 
     acme_bank_alert_job:
       name: acme_bank_alert_job
-      description: "Periodic alert check — queries metrics table and fires ServiceNow incidents"
+      description: "Periodic alert check — detects threshold violations and fires ServiceNow incidents via webhook_notifications.on_failure"
+
       tasks:
+        # Detects threshold violations, writes to acme_bank_alert_violations,
+        # raises exception if any found — this causes the job to FAIL,
+        # which triggers webhook_notifications.on_failure to ServiceNow.
         - task_key: check_alerts
           notebook_task:
-            notebook_path: ../notebooks/04_servicenow_alert.py
+            notebook_path: ../notebooks/03_check_alerts.py
             base_parameters:
               catalog: ${var.catalog_name}
               schema: ${var.schema_name}
-          job_cluster_key: alert_cluster
 
-      job_clusters:
-        - job_cluster_key: alert_cluster
-          new_cluster:
-            spark_version: 15.4.x-scala2.12
-            node_type_id: Standard_DS3_v2
-            num_workers: 0
-            data_security_mode: SINGLE_USER
-            spark_conf:
-              spark.databricks.cluster.profile: singleNode
-              spark.master: "local[*]"
-            custom_tags:
-              ResourceClass: SingleNode
+
+      # Fires an HTTP webhook to the ServiceNow notification destination
+      # when the check_alerts task fails (violations detected).
+      webhook_notifications:
+        on_failure:
+          - id: ${var.servicenow_webhook_destination_id}
 
       schedule:
         quartz_cron_expression: "0 */5 * * * ?"
         timezone_id: America/Sao_Paulo
-        pause_status: PAUSED   # Enable after configuring real ServiceNow credentials
+        pause_status: PAUSED   # Set to UNPAUSED once credentials are configured

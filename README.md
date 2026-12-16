@@ -1,43 +1,79 @@
 # ACME Bank — Databricks Streaming Monitoring PoC
 
-End-to-end proof of concept demonstrating Structured Streaming observability on Databricks,
-with integration hooks for **ServiceNow** (incident creation) and **Dynatrace** (APM/metrics).
+> ⚠️ **Disclaimer — Proof of Concept Only**
+>
+> This repository is a **demonstration prototype** created for a ACME Bank
+> evaluation. All code, configurations, architecture patterns, credentials
+> placeholders, and integration designs are provided **for illustrative purposes
+> only** and are **not intended for production use**.
+>
+> Specifically:
+> - **No production-hardening** has been applied (no retry logic, no dead-letter
+>   queues, no SLA guarantees, no HA/DR design).
+> - **Credentials and secrets** visible in code are placeholders; the workspace
+>   versions use real credentials that must be rotated and managed via a secrets
+>   manager before any production deployment.
+> - **Thresholds and field mappings** (ServiceNow urgency, assignment group, alert
+>   windows) are illustrative — they must be reviewed and adjusted to match
+>   ACME Bank's operational requirements.
+> - **ServiceNow and Dynatrace integrations** demonstrate the connection pattern
+>   only; they do not implement deduplication, escalation policies, or ITSM
+>   workflow automation.
+> - **Databricks Asset Bundle targets** (`dev`/`prod`) point to the same workspace
+>   for convenience; a real deployment would use separate workspaces with proper
+>   RBAC and CI/CD gates.
+>
+> Use this as a **starting point and reference architecture**, not as
+> production-ready code.
 
-**Target workspace:** any Unity Catalog–enabled Azure Databricks workspace, e.g. `https://<your-workspace>.azuredatabricks.net`
+End-to-end proof of concept demonstrating Structured Streaming observability on Databricks,
+with integration to **ServiceNow** (incident creation via webhook) and **Dynatrace** (MINT API push).
+
+**Workspace:** `https://<your-workspace>.azuredatabricks.net`
+**Catalog:** `main`
+**Schema:** `acme_bank_streaming_monitoring`
 
 ---
 
 ## Architecture
 
 ```
-┌─────────────────────────────────────────────────────┐
-│              Databricks (Databricks workspace)             │
-│                                                     │
-│  ┌──────────────┐    ┌──────────────────────────┐   │
-│  │   Job A      │    │         Job B            │   │
-│  │  rate source │    │  mock transactions +     │   │
-│  │  → Delta UC  │    │  customer aggregations   │   │
-│  └──────┬───────┘    └────────────┬─────────────┘   │
-│         │                         │                  │
-│         └──────────┬──────────────┘                  │
-│                    ▼                                  │
-│       AcmeBankStreamingListener                      │
-│       (per-micro-batch metrics)                       │
-│                    │                                  │
-│                    ▼                                  │
-│       acme_bank_stream_metrics (Delta / UC)           │
-│                    │                                  │
-│          ┌─────────┴──────────┐                       │
-│          ▼                    ▼                       │
-│   SQL Dashboard         Alert Job (5 min)            │
-│   (latency, throughput  │                            │
-│    batch health)        ▼                            │
-│                   ServiceNow API ──► Incident         │
-│                   (placeholder)                       │
-│                                                     │
-│  Dynatrace ◄── Option 1: Extension (system tables)  │
-│            ◄── Option 2: Listener push (MINT API)   │
-└─────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────┐
+│                  Databricks Workspace                        │
+│                                                              │
+│  ┌──────────────┐    ┌──────────────────────────┐            │
+│  │   Job A      │    │         Job B            │            │
+│  │  rate source │    │  mock transactions +     │            │
+│  │  → Delta UC  │    │  customer aggregations   │            │
+│  └──────┬───────┘    └────────────┬─────────────┘            │
+│         │  StreamingQueryListener │  (embedded in notebooks) │
+│         └──────────┬──────────────┘                          │
+│                    ▼                                         │
+│       acme_bank_stream_metrics (Delta / UC)                  │
+│                    │                                         │
+│          ┌─────────┴──────────┐                              │
+│          ▼                    ▼                              │
+│   SQL Dashboard        acme_bank_alert_job (every 5 min)    │
+│   (Lakeview)                  │                              │
+│                               ▼                              │
+│                        check_alerts notebook                 │
+│                        writes → acme_bank_alert_violations   │
+│                        raises exception if violations found  │
+│                               │ job FAILS                    │
+│                               ▼                              │
+│                  webhook_notifications.on_failure            │
+│                               │                              │
+└───────────────────────────────┼──────────────────────────────┘
+                                │ HTTP POST (Basic auth)
+                                ▼
+              ServiceNow Scripted REST API
+              /api/<api_namespace>/databricks_webhook/event
+                                │
+                                ▼
+                     Incident created in ServiceNow
+
+Dynatrace ◄── MINT API push from StreamingQueryListener
+               (4 metrics per micro-batch, per query)
 ```
 
 ---
@@ -45,89 +81,155 @@ with integration hooks for **ServiceNow** (incident creation) and **Dynatrace** 
 ## Repository Structure
 
 ```
-bundles/
-  databricks.yml            DAB root — targets dev + prod
-  resources/
-    clusters.yml            Shared interactive cluster
-    jobs.yml                Jobs A, B, and alert job
-    unity_catalog.yml       Schema + checkpoint volume
-    connections.yml         ServiceNow HTTP connection placeholder
+databricks.yml                  DAB root — variables, dev + prod targets
+resources/
+  jobs.yml                      Jobs A, B, and alert job definitions
+  dashboards.yml                Lakeview dashboard reference
 notebooks/
-  00_setup.py               One-time setup (catalog, schema, tables, volume)
-  01_job_a_rate_source.py   Job A: rate source → Delta
-  02_job_b_transactions.py  Job B: mock transactions → raw + aggregations
-  03_streaming_listener.py  StreamingQueryListener → acme_bank_stream_metrics
-  04_servicenow_alert.py    Threshold checks → ServiceNow incident API
-  05_dashboard_queries.sql  SQL queries powering the dashboard
-dashboards/
-  acme_bank_monitoring_dashboard.yml   Lakeview dashboard definition
+  00_setup.py                   One-time setup (catalog, schema, tables, volume)
+  01_job_a_rate_source.py       Job A: rate source → Delta + listener + Dynatrace push
+  02_job_b_transactions.py      Job B: mock transactions → Delta + listener + Dynatrace push
+  03_check_alerts.py            Threshold detector — writes violations, raises exception
+  04_dashboard_queries.sql      SQL queries powering the Lakeview dashboard
 docs/
-  dynatrace-integration.md  Option 1 (extension) + Option 2 (push API)
-  demo-guide.md             15-min demo script for the customer meeting
+  dynatrace-integration.md      Option 1 (extension) + Option 2b (MINT API push)
+  demo-guide.md                 Step-by-step demo script
 ```
 
 ---
 
 ## Prerequisites
 
-- Databricks CLI ≥ 0.278.0 (`databricks --version`)
-- Unity Catalog enabled on your Databricks workspace
-- `CREATE SCHEMA` privilege on the `acme_bank_poc` catalog
-- A CLI profile configured in `~/.databrickscfg` pointing to your Databricks workspace
+- Databricks CLI ≥ 0.297.0 (`databricks --version`)
+- A CLI profile configured in `~/.databrickscfg` pointing to the workspace
+- Unity Catalog enabled — catalog `main` with schema `acme_bank_streaming_monitoring`
+- Databricks notification destination `<servicenow-destination-id>` configured (ServiceNow webhook)
+- ServiceNow Scripted REST API deployed at `https://YOUR_INSTANCE.service-now.com/api/<api_namespace>/databricks_webhook/event`
 
 ---
 
 ## Deploy
 
 ```bash
-# 1. Validate bundle
+# The ServiceNow destination ID has no default — export it once per shell
+export BUNDLE_VAR_servicenow_webhook_destination_id=<servicenow-destination-id>
+
+# 1. Validate bundle (add --profile <your-profile> if not using DEFAULT)
 databricks bundle validate
 
-# 2. Deploy to dev (default target)
+# 2. Deploy to dev (default target); override the catalog with --var catalog_name=<catalog> if needed
 databricks bundle deploy --target dev
 
-# 3. Run one-time setup
-databricks bundle run acme_bank_setup --target dev   # or open 00_setup.py interactively
-
-# 4. Start streaming jobs
+# 3. Start streaming jobs (continuous — run once, stay running)
 databricks bundle run acme_bank_stream_job_a --target dev
 databricks bundle run acme_bank_stream_job_b --target dev
+
+# 4. Run the alert job manually (or unpause the schedule — see below)
+databricks bundle run acme_bank_alert_job --target dev
 ```
 
 ---
 
-## Demo
+## Alert Job Schedule
 
-See [docs/demo-guide.md](docs/demo-guide.md) for the full 15-minute demo script.
+The alert job (`acme_bank_alert_job`) is scheduled every 5 minutes but **starts paused**.
 
----
+To enable automatic scheduling, change `pause_status: PAUSED` → `pause_status: UNPAUSED`
+in `resources/jobs.yml` and redeploy:
 
-## ServiceNow Configuration
-
-Edit `notebooks/04_servicenow_alert.py` and replace the four `# ← Replace` lines:
-
-```python
-SERVICENOW_URL      = "https://YOUR_INSTANCE.service-now.com"
-SERVICENOW_USERNAME = "YOUR_USERNAME"
-SERVICENOW_PASSWORD = "YOUR_PASSWORD"
-FIELD_MAPPING = { "assignment_group": "DataPlatform_Ops", ... }
-```
-
-Or use Databricks Secrets (recommended):
 ```bash
-databricks secrets create-scope --scope acme_bank_poc
-databricks secrets put --scope acme_bank_poc --key servicenow_url
+databricks bundle deploy --target dev
 ```
-
-Then in the notebook: `SERVICENOW_URL = dbutils.secrets.get("acme_bank_poc", "servicenow_url")`
-
-After configuring, set `pause_status: UNPAUSED` for `acme_bank_alert_job` in
-`bundles/resources/jobs.yml` and redeploy.
 
 ---
 
-## Dynatrace Configuration
+## ServiceNow Integration
 
-See [docs/dynatrace-integration.md](docs/dynatrace-integration.md) for both options:
-- **Option 1** — Databricks Workspace Extension (no code changes)
-- **Option 2** — Push metrics from the Listener (one uncommented line)
+The alert job uses **`webhook_notifications.on_failure`** — when `check_alerts` detects
+violations and raises an exception, the job fails and Databricks automatically POSTs
+to the configured notification destination.
+
+### Notification Destination
+
+The destination (`<servicenow-destination-id>`) points to the ServiceNow
+Scripted REST API. To recreate it (e.g. after a workspace migration):
+
+```bash
+databricks api post /api/2.0/notification-destinations --profile <your-profile> --json '{
+  "display_name": "ServiceNow Webhook",
+  "config": {
+    "generic_webhook": {
+      "url": "https://YOUR_INSTANCE.service-now.com/api/<api_namespace>/databricks_webhook/event",
+      "username": "YOUR_USERNAME",
+      "password": "YOUR_PASSWORD"
+    }
+  }
+}'
+```
+
+Then update `servicenow_webhook_destination_id` in `databricks.yml` and redeploy.
+
+### ServiceNow Scripted REST API
+
+The endpoint lives at:
+```
+POST https://YOUR_INSTANCE.service-now.com/api/<api_namespace>/databricks_webhook/event
+```
+
+Script (in ServiceNow Studio → Databricks Webhook Receiver → receive resource):
+```javascript
+(function process(request, response) {
+    var body = JSON.parse(request.body.dataString || "{}");
+    var inc = new GlideRecord("incident");
+    inc.initialize();
+    inc.short_description = "[Databricks] Alert job failed: " + (body.job_name || "acme_bank_alert_job");
+    inc.description = "Databricks streaming alert detected threshold violations.\n\n" +
+        "Job: " + (body.job_name || "") + "\n" +
+        "Run URL: " + (body.run_page_url || "") + "\n" +
+        "Message: " + (body.state_message || "") + "\n" +
+        "Run ID: " + (body.run_id || "");
+    inc.urgency = 2;
+    inc.assignment_group.setDisplayValue("Service Desk");
+    inc.caller_id.setDisplayValue("admin");
+    inc.insert();
+    gs.log("Databricks Webhook: incident created " + inc.number, "databricks_webhook");
+    response.setStatus(200);
+    response.setBody({ status: "received", incident: inc.number });
+})(request, response);
+```
+
+Verify in ServiceNow: **System Log → All** filtered by Source = `databricks_webhook`.
+
+---
+
+## Dynatrace Integration
+
+See [docs/dynatrace-integration.md](docs/dynatrace-integration.md).
+
+The listener pushes 4 metrics per micro-batch to the Dynatrace MINT API:
+- `acme_bank.streaming.batch_duration_ms`
+- `acme_bank.streaming.input_rows_per_second`
+- `acme_bank.streaming.processed_rows_per_second`
+- `acme_bank.streaming.num_input_rows`
+
+Configure `DT_METRICS_INGEST_URL` and `DT_API_TOKEN` in notebooks 01 and 02
+(or use Databricks Secrets).
+
+---
+
+## Key Tables (Unity Catalog)
+
+| Table | Description |
+|---|---|
+| `acme_bank_stream_metrics` | Per-micro-batch metrics from all streaming queries |
+| `acme_bank_alert_violations` | Detected threshold violations with notification status |
+
+```sql
+-- Latest metrics
+SELECT * FROM main.acme_bank_streaming_monitoring.acme_bank_stream_metrics
+ORDER BY recorded_at DESC LIMIT 20;
+
+-- Recent violations
+SELECT * FROM main.acme_bank_streaming_monitoring.acme_bank_alert_violations
+ORDER BY detected_at DESC LIMIT 10;
+```

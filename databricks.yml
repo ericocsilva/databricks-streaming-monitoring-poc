@@ -18,6 +18,8 @@ variables:
   checkpoint_base:
     description: UC Volume path for streaming checkpoints
     default: /Volumes/${var.catalog_name}/${var.schema_name}/checkpoints
+  servicenow_webhook_destination_id:
+    description: Databricks notification destination ID for the ServiceNow webhook (pass with --var)
 
 targets:
   dev:
